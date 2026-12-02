@@ -1,6 +1,6 @@
 import { createServer } from 'node:http';
 import { createHmac, timingSafeEqual } from 'node:crypto';
-import { lstatSync } from 'node:fs';
+import { closeSync, lstatSync, openSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 
@@ -69,8 +69,13 @@ export function createApp({ connections, fixture, database = ':memory:', clock =
     if (new Set(connections.map(key)).size !== connections.length) throw new Error('Обнаружено повторное подключение или ключ.');
   }
   if (database !== ':memory:') {
-    const stats = lstatSync(database, { throwIfNoEntry: false });
-    if (stats && (!stats.isFile() || (stats.mode & 0o077))) throw new Error('Файл BI_DB должен быть обычным файлом с доступом только владельца.');
+    try {
+      closeSync(openSync(database, 'wx', 0o600));
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+    }
+    const stats = lstatSync(database);
+    if (!stats.isFile() || (stats.mode & 0o077)) throw new Error('Файл BI_DB должен быть обычным файлом с доступом только владельца.');
   }
   const db = new DatabaseSync(database);
   db.exec(`
@@ -176,7 +181,7 @@ export function createApp({ connections, fixture, database = ':memory:', clock =
       try { body = JSON.parse(raw); } catch { fail(400, 'Некорректный JSON.'); }
       const user = body?.who?.user_id;
       if (body?.ts !== Number(ts) || body?.who?.member_id !== connection.member || typeof body?.who?.host !== 'string' || body.who.host.toLowerCase() !== connection.host || !connection.users.includes(user)) fail(401, 'Сотрудник или портал не подтверждены.');
-      if (!/^[a-f0-9]{32}$/.test(body.nonce ?? '')) fail(400, 'Некорректный nonce.');
+      if (typeof body.nonce !== 'string' || !/^[a-f0-9]{32}$/.test(body.nonce)) fail(400, 'Некорректный nonce.');
       const portal = JSON.stringify([connection.host, connection.member]);
       expire.run(now);
       if (!nonce.run(portal, body.nonce, now + 601).changes) fail(409, 'Повторный запрос.');

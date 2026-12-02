@@ -1,10 +1,12 @@
 import { createServer } from 'node:http';
 import { createHmac, timingSafeEqual } from 'node:crypto';
+import { lstatSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 
 const properties = {
   id: { type: 'string', minLength: 1, maxLength: 80 },
+  after: { type: 'string', minLength: 1, maxLength: 80 },
   title: { type: 'string', minLength: 1, maxLength: 120 },
   from: { type: 'string', maxLength: 10 },
   to: { type: 'string', maxLength: 10 },
@@ -15,7 +17,7 @@ const define = (name, title, description, kind, keys, required = keys) => ({
   input: { type: 'object', properties: Object.fromEntries(keys.map(key => [key, properties[key]])), required, additionalProperties: false }
 });
 export const manifest = [
-  define('bi_report_list', 'Список отчётов', 'Показывает доступные сотруднику сохранённые отчёты.', 'read', []),
+  define('bi_report_list', 'Список отчётов', 'Показывает доступные сотруднику сохранённые отчёты.', 'read', ['after'], []),
   define('bi_report_get', 'Открыть отчёт', 'Возвращает название и настройки сохранённого отчёта.', 'read', ['id']),
   define('bi_report_run', 'Рассчитать отчёт', 'Рассчитывает продажи за выбранный интервал по дням.', 'read', ['id', 'from', 'to'], ['id']),
   define('bi_report_preview', 'Предпросмотр отчёта', 'Рассчитывает показатели будущего отчёта без сохранения.', 'read', ['title', 'from', 'to']),
@@ -44,11 +46,31 @@ function verify(secret, ts, raw, signature) {
 
 export function createApp({ connections, fixture, database = ':memory:', clock = Date.now }) {
   if (fixture !== true) throw new Error('Этот запуск поддерживает только явно включённый тестовый источник.');
-  for (const c of connections) {
-    if (!c.host || !c.member || !c.path || !/^[A-Za-z0-9_-]+$/.test(c.path) || typeof c.secret !== 'string' || c.secret.length < 32 || !Array.isArray(c.users) || !c.users.every(u => Number.isSafeInteger(u) && u > 0)) throw new Error('Некорректное подключение.');
-  }
+  if (!Array.isArray(connections)) throw new Error('Подключения должны быть массивом.');
+  connections = connections.map(c => {
+    if (!c || typeof c.host !== 'string' || !/^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/i.test(c.host)
+      || typeof c.member !== 'string' || !c.member || c.member.length > 128
+      || typeof c.path !== 'string' || !/^[A-Za-z0-9_-]{1,80}$/.test(c.path)
+      || typeof c.secret !== 'string' || c.secret.length < 32
+      || !Array.isArray(c.users) || !c.users.every(u => Number.isSafeInteger(u) && u > 0)
+      || (c.currency !== undefined && (typeof c.currency !== 'string' || !/^[A-Z]{3}$/.test(c.currency)))) {
+      throw new Error('Некорректное подключение.');
+    }
+    const sales = c.sales ?? [];
+    if (!Array.isArray(sales) || !sales.every(row => row && c.users.includes(row.userId)
+      && Number.isSafeInteger(row.revenueMinor) && Number.isFinite(day(row.day)))) {
+      throw new Error('Некорректные строки тестового источника.');
+    }
+    const sum = sales.reduce((total, row) => total + Math.abs(row.revenueMinor), 0);
+    if (!Number.isSafeInteger(sum)) throw new Error('Сумма тестового источника превышает допустимое значение.');
+    return { ...c, host: c.host.toLowerCase(), sales };
+  });
   for (const key of [c => c.path, c => c.secret, c => JSON.stringify([c.host, c.member])]) {
     if (new Set(connections.map(key)).size !== connections.length) throw new Error('Обнаружено повторное подключение или ключ.');
+  }
+  if (database !== ':memory:') {
+    const stats = lstatSync(database, { throwIfNoEntry: false });
+    if (stats && (!stats.isFile() || (stats.mode & 0o077))) throw new Error('Файл BI_DB должен быть обычным файлом с доступом только владельца.');
   }
   const db = new DatabaseSync(database);
   db.exec(`
@@ -63,7 +85,7 @@ export function createApp({ connections, fixture, database = ':memory:', clock =
     );
   `);
   const latest = db.prepare('SELECT id, version, title, from_day AS "from", to_day AS "to" FROM versions WHERE portal=? AND owner=? AND id=? ORDER BY version DESC LIMIT 1');
-  const list = db.prepare('SELECT id, MAX(version) AS version FROM versions WHERE portal=? AND owner=? GROUP BY id ORDER BY id LIMIT 50');
+  const list = db.prepare('SELECT id, MAX(version) AS version FROM versions WHERE portal=? AND owner=? AND id>? GROUP BY id ORDER BY id LIMIT 51');
   const insert = db.prepare('INSERT INTO versions VALUES (?,?,?,?,?,?,?)');
   const expire = db.prepare('DELETE FROM nonces WHERE expires <= ?');
   const nonce = db.prepare('INSERT OR IGNORE INTO nonces VALUES (?,?,?)');
@@ -94,7 +116,12 @@ export function createApp({ connections, fixture, database = ':memory:', clock =
         typeof value !== 'string' || !value.trim() || (prop.maxLength && value.length > prop.maxLength))) fail(400, 'Недопустимые аргументы.');
     }
     const { portal, user } = actor;
-    if (tool === 'bi_report_list') return list.all(portal, user).map(({id}) => latest.get(portal, user, id));
+    if (tool === 'bi_report_list') {
+      if (args.after && !/^[a-zA-Z0-9_-]+$/.test(args.after)) fail(400, 'Недопустимый курсор.');
+      const page = list.all(portal, user, args.after ?? '');
+      const reports = page.slice(0, 50).map(({id}) => latest.get(portal, user, id));
+      return { reports, next: page.length > 50 ? reports.at(-1).id : null };
+    }
     if (tool === 'bi_report_preview') return calculate(actor, { title: args.title, from: args.from, to: args.to });
     if (args.id && !/^[a-zA-Z0-9_-]+$/.test(args.id)) fail(400, 'Недопустимый идентификатор отчёта.');
     if (tool === 'bi_report_save') {
@@ -124,7 +151,7 @@ export function createApp({ connections, fixture, database = ':memory:', clock =
   const server = createServer(async (req, res) => {
     const reply = (status, data) => res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }).end(JSON.stringify(data));
     try {
-      if (req.method === 'GET' && req.url === '/health') return reply(200, { status: 'ok', ready: true, source: 'fixture', commit: process.env.APP_COMMIT ?? null });
+      if (req.method === 'GET' && req.url === '/health') return reply(200, { status: 'ok', ready: true, connections: connections.length, source: 'fixture', commit: process.env.APP_COMMIT ?? null });
       const route = /^\/([A-Za-z0-9_-]+)\/api\/mcp\/(manifest|call)$/.exec(req.url);
       if (!route || req.method !== (route[2] === 'manifest' ? 'GET' : 'POST')) fail(404, 'Маршрут не найден.');
       const [, path, operation] = route;
@@ -148,7 +175,7 @@ export function createApp({ connections, fixture, database = ':memory:', clock =
       let body;
       try { body = JSON.parse(raw); } catch { fail(400, 'Некорректный JSON.'); }
       const user = body?.who?.user_id;
-      if (body?.ts !== Number(ts) || body?.who?.member_id !== connection.member || body?.who?.host?.toLowerCase?.() !== connection.host || !connection.users.includes(user)) fail(401, 'Сотрудник или портал не подтверждены.');
+      if (body?.ts !== Number(ts) || body?.who?.member_id !== connection.member || typeof body?.who?.host !== 'string' || body.who.host.toLowerCase() !== connection.host || !connection.users.includes(user)) fail(401, 'Сотрудник или портал не подтверждены.');
       if (!/^[a-f0-9]{32}$/.test(body.nonce ?? '')) fail(400, 'Некорректный nonce.');
       const portal = JSON.stringify([connection.host, connection.member]);
       expire.run(now);
@@ -169,6 +196,7 @@ export function createApp({ connections, fixture, database = ':memory:', clock =
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  process.umask(0o077);
   const connections = JSON.parse(process.env.BI_CONNECTIONS ?? '[]');
   const app = createApp({ connections, fixture: process.env.BI_FIXTURE === '1', database: process.env.BI_DB ?? 'bi.sqlite' });
   app.listen(Number(process.env.PORT ?? 3101), process.env.HOST ?? '127.0.0.1');
